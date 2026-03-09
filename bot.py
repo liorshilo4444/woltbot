@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters, ConversationHandler, CallbackQueryHandler
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -16,6 +16,12 @@ USERS_FILE = Path("users.txt")
 USER_LOCATIONS_FILE = Path("user_locations.txt")
 POLL_INTERVAL_MIN = 45  # seconds
 POLL_INTERVAL_MAX = 70  # seconds
+
+# Menu button texts
+MENU_SEARCH = "🔍 Search Restaurant"
+MENU_SET_LOCATION = "📍 Set Location"
+MENU_MY_LOCATION = "ℹ️ My Location"
+MENU_CANCEL = "❌ Cancel Monitoring"
 
 # Conversation states
 WAITING_FOR_SEARCH_QUERY = 1
@@ -57,6 +63,31 @@ def save_user_locations() -> None:
     USER_LOCATIONS_FILE.write_text("\n".join(lines) + "\n" if lines else "")
 
 
+def get_main_menu_keyboard() -> ReplyKeyboardMarkup:
+    """Create the main menu keyboard."""
+    keyboard = [
+        [KeyboardButton(MENU_SEARCH), KeyboardButton(MENU_SET_LOCATION)],
+        [KeyboardButton(MENU_MY_LOCATION), KeyboardButton(MENU_CANCEL)],
+    ]
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=True
+    )
+
+
+async def show_main_menu(update: Update, text: str = None) -> None:
+    """Show the main menu keyboard."""
+    menu = get_main_menu_keyboard()
+    if text is None:
+        text = "Choose an option from the menu below:"
+
+    if update.callback_query:
+        await update.callback_query.message.reply_text(text, reply_markup=menu)
+    else:
+        await update.message.reply_text(text, reply_markup=menu)
+
+
 async def search_venues(query: str, lat: str = WOLT_LAT, lon: str = WOLT_LON) -> list[dict]:
     """Search for venues on Wolt using free text query."""
     async with httpx.AsyncClient(timeout=10) as client:
@@ -93,13 +124,24 @@ async def search_venues(query: str, lat: str = WOLT_LAT, lon: str = WOLT_LON) ->
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Welcome new users with setup guide and main menu."""
     chat_id = update.effective_chat.id
     if chat_id not in users:
         users.add(chat_id)
         save_users()
-    await update.message.reply_text(
-        "You're registered! You'll be notified when GDB's Wolt status changes."
+
+    welcome_text = (
+        "👋 Welcome to Wolt Monitor Bot!\n\n"
+        "This bot helps you monitor restaurant availability on Wolt.\n\n"
+        "🎯 How it works:\n"
+        "1. Set your location 📍\n"
+        "2. Search for a restaurant 🔍\n"
+        "3. Get notified when it's online! 🔔\n\n"
+        "Use the menu below to get started:"
     )
+
+    menu = get_main_menu_keyboard()
+    await update.message.reply_text(welcome_text, reply_markup=menu)
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -112,8 +154,6 @@ async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def setlocation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Ask user to share their location."""
-    from telegram import KeyboardButton, ReplyKeyboardMarkup
-
     keyboard = [[KeyboardButton("📍 Share My Location", request_location=True)]]
     reply_markup = ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
 
@@ -126,8 +166,6 @@ async def setlocation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle location message from user."""
-    from telegram import ReplyKeyboardRemove
-
     chat_id = update.effective_chat.id
     location = update.message.location
 
@@ -138,13 +176,24 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         user_locations[chat_id] = (lat, lon)
         save_user_locations()
 
-        await update.message.reply_text(
+        # Create inline quick action buttons
+        keyboard = [
+            [InlineKeyboardButton("🔍 Search Restaurants", callback_data="quick_search")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        message_text = (
             f"✅ Location saved!\n"
             f"📍 Latitude: {lat}\n"
             f"📍 Longitude: {lon}\n\n"
-            f"You can now search for restaurants in your area using /search",
-            reply_markup=ReplyKeyboardRemove()
+            f"You can now search for restaurants in your area."
         )
+
+        # Send message with inline buttons
+        await update.message.reply_text(message_text, reply_markup=reply_markup)
+
+        # Show main menu
+        await show_main_menu(update, "What would you like to do next?")
 
 
 async def mylocation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -153,17 +202,29 @@ async def mylocation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     if chat_id in user_locations:
         lat, lon = user_locations[chat_id]
+
+        # Create inline quick action buttons
+        keyboard = [
+            [InlineKeyboardButton("🔄 Update Location", callback_data="quick_setlocation")],
+            [InlineKeyboardButton("🔍 Search Restaurants", callback_data="quick_search")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
         await update.message.reply_text(
             f"📍 Your current location:\n"
             f"Latitude: {lat}\n"
-            f"Longitude: {lon}\n\n"
-            f"Use /setlocation to update your location."
+            f"Longitude: {lon}",
+            reply_markup=reply_markup
         )
     else:
+        # Create inline button to set location
+        keyboard = [[InlineKeyboardButton("📍 Set Location Now", callback_data="quick_setlocation")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
         await update.message.reply_text(
             f"📍 You haven't set a location yet.\n"
-            f"Using default location: Tel Aviv, Israel\n\n"
-            f"Use /setlocation to set your location."
+            f"Using default location: Tel Aviv, Israel",
+            reply_markup=reply_markup
         )
 
 
@@ -190,9 +251,47 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if chat_id in active_monitors:
         active_monitors[chat_id].cancel()
         del active_monitors[chat_id]
-        await update.message.reply_text("Monitoring cancelled.")
+        await update.message.reply_text("✅ Monitoring cancelled.")
     else:
-        await update.message.reply_text("No active monitoring to cancel.")
+        await update.message.reply_text("ℹ️ No active monitoring to cancel.")
+
+    await show_main_menu(update)
+    return ConversationHandler.END
+
+
+async def handle_menu_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Route menu button clicks to appropriate handlers."""
+    text = update.message.text
+
+    if text == MENU_SEARCH:
+        return await search(update, context)
+    elif text == MENU_SET_LOCATION:
+        await setlocation(update, context)
+        return ConversationHandler.END
+    elif text == MENU_MY_LOCATION:
+        await mylocation(update, context)
+        return ConversationHandler.END
+    elif text == MENU_CANCEL:
+        return await cancel(update, context)
+    else:
+        # Unknown button or regular text during conversation
+        return ConversationHandler.END
+
+
+async def handle_quick_actions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle inline button quick actions."""
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "quick_search":
+        # Trigger search flow
+        update.message = query.message
+        return await search(update, context)
+    elif query.data == "quick_setlocation":
+        # Trigger set location
+        update.message = query.message
+        await setlocation(update, context)
+        return ConversationHandler.END
 
     return ConversationHandler.END
 
@@ -280,11 +379,16 @@ async def handle_venue_selection(update: Update, context: ContextTypes.DEFAULT_T
     )
     active_monitors[chat_id] = task
 
-    await query.edit_message_text(
+    # Update message with monitoring status
+    status_text = (
         f"✅ Monitoring '{selected_venue['name']}'...\n"
-        f"I'll check every 45-70 seconds for up to 4 hours.\n"
-        f"Use /cancel to stop monitoring."
+        f"I'll check every 45-70 seconds for up to 4 hours.\n\n"
+        f"Use the menu below to perform other actions."
     )
+    await query.edit_message_text(status_text)
+
+    # Show main menu
+    await query.message.reply_text("What would you like to do next?", reply_markup=get_main_menu_keyboard())
 
     # Clean up user data
     context.user_data.clear()
@@ -363,35 +467,55 @@ def main() -> None:
     load_user_locations()
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # Command handlers
+    # Command handlers (kept for backwards compatibility and /start)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("setlocation", setlocation))
     app.add_handler(CommandHandler("mylocation", mylocation))
+    app.add_handler(CommandHandler("search", search))
+    app.add_handler(CommandHandler("cancel", cancel))
 
     # Location message handler
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
+    # Quick action buttons handler (inline buttons)
+    app.add_handler(CallbackQueryHandler(handle_quick_actions, pattern="^quick_"))
+
     # Conversation handler for restaurant search
     conv_handler = ConversationHandler(
-        entry_points=[CommandHandler("search", search)],
+        entry_points=[
+            CommandHandler("search", search),
+            MessageHandler(filters.Regex(f"^{MENU_SEARCH}$"), search),
+            CallbackQueryHandler(handle_quick_actions, pattern="^quick_search$"),
+        ],
         states={
             WAITING_FOR_SEARCH_QUERY: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_search_query)],
             CHOOSING_FROM_RESULTS: [CallbackQueryHandler(handle_venue_selection, pattern="^venue_")],
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            MessageHandler(filters.Regex(f"^{MENU_CANCEL}$"), cancel),
+        ],
         per_message=False,
     )
     app.add_handler(conv_handler)
 
+    # Menu button handler (must be after conversation handler to not interfere)
+    app.add_handler(MessageHandler(
+        filters.Regex(f"^({MENU_SET_LOCATION}|{MENU_MY_LOCATION}|{MENU_CANCEL})$"),
+        handle_menu_buttons
+    ))
+
     print("Bot started!")
-    print("Commands:")
-    print("  /start - Register for notifications")
-    print("  /stop - Unregister from notifications")
-    print("  /setlocation - Set your location")
-    print("  /mylocation - View your current location")
-    print("  /search - Search and monitor restaurants")
-    print("  /cancel - Cancel current monitoring")
+    print("\n🎯 Main Features:")
+    print("  • Persistent menu buttons for easy navigation")
+    print("  • Location-based restaurant search")
+    print("  • Real-time monitoring notifications")
+    print("\n📱 User Interface:")
+    print("  - Menu buttons (primary interface)")
+    print("  - Inline action buttons (quick actions)")
+    print("  - Commands still work for power users")
+    print("\nReady to accept connections!")
     app.run_polling()
 
 
