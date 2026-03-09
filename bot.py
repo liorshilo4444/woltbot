@@ -13,6 +13,7 @@ WOLT_SEARCH_URL = "https://restaurant-api.wolt.com/v1/pages/search"
 WOLT_LAT = "32.07381"
 WOLT_LON = "34.781944"
 USERS_FILE = Path("users.txt")
+USER_LOCATIONS_FILE = Path("user_locations.txt")
 POLL_INTERVAL_MIN = 45  # seconds
 POLL_INTERVAL_MAX = 70  # seconds
 
@@ -20,8 +21,9 @@ POLL_INTERVAL_MAX = 70  # seconds
 WAITING_FOR_SEARCH_QUERY = 1
 CHOOSING_FROM_RESULTS = 2
 
-# In-memory user set and active monitors
+# In-memory user set, locations, and active monitors
 users: set[int] = set()
+user_locations: dict[int, tuple[str, str]] = {}  # chat_id -> (lat, lon)
 active_monitors: dict[int, asyncio.Task] = {}  # chat_id -> monitor task
 
 
@@ -37,15 +39,33 @@ def save_users() -> None:
     USERS_FILE.write_text("\n".join(str(uid) for uid in users) + "\n" if users else "")
 
 
-async def search_venues(query: str) -> list[dict]:
+def load_user_locations() -> None:
+    """Load user locations from file."""
+    if USER_LOCATIONS_FILE.exists():
+        for line in USER_LOCATIONS_FILE.read_text().splitlines():
+            line = line.strip()
+            if line and ":" in line:
+                parts = line.split(":")
+                if len(parts) == 3:
+                    chat_id, lat, lon = parts
+                    user_locations[int(chat_id)] = (lat, lon)
+
+
+def save_user_locations() -> None:
+    """Save user locations to file."""
+    lines = [f"{chat_id}:{lat}:{lon}" for chat_id, (lat, lon) in user_locations.items()]
+    USER_LOCATIONS_FILE.write_text("\n".join(lines) + "\n" if lines else "")
+
+
+async def search_venues(query: str, lat: str = WOLT_LAT, lon: str = WOLT_LON) -> list[dict]:
     """Search for venues on Wolt using free text query."""
     async with httpx.AsyncClient(timeout=10) as client:
         try:
             payload = {
                 "q": query,
                 "target": "venues",
-                "lat": WOLT_LAT,
-                "lon": WOLT_LON
+                "lat": lat,
+                "lon": lon
             }
             resp = await client.post(WOLT_SEARCH_URL, json=payload)
             resp.raise_for_status()
@@ -90,6 +110,63 @@ async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("You've been unregistered. Send /start to re-register.")
 
 
+async def setlocation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ask user to share their location."""
+    from telegram import KeyboardButton, ReplyKeyboardMarkup
+
+    keyboard = [[KeyboardButton("📍 Share My Location", request_location=True)]]
+    reply_markup = ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
+
+    await update.message.reply_text(
+        "📍 Please share your location so I can find restaurants near you.\n"
+        "Tap the button below to share your location:",
+        reply_markup=reply_markup
+    )
+
+
+async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle location message from user."""
+    from telegram import ReplyKeyboardRemove
+
+    chat_id = update.effective_chat.id
+    location = update.message.location
+
+    if location:
+        lat = str(location.latitude)
+        lon = str(location.longitude)
+
+        user_locations[chat_id] = (lat, lon)
+        save_user_locations()
+
+        await update.message.reply_text(
+            f"✅ Location saved!\n"
+            f"📍 Latitude: {lat}\n"
+            f"📍 Longitude: {lon}\n\n"
+            f"You can now search for restaurants in your area using /search",
+            reply_markup=ReplyKeyboardRemove()
+        )
+
+
+async def mylocation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show user's current saved location."""
+    chat_id = update.effective_chat.id
+
+    if chat_id in user_locations:
+        lat, lon = user_locations[chat_id]
+        await update.message.reply_text(
+            f"📍 Your current location:\n"
+            f"Latitude: {lat}\n"
+            f"Longitude: {lon}\n\n"
+            f"Use /setlocation to update your location."
+        )
+    else:
+        await update.message.reply_text(
+            f"📍 You haven't set a location yet.\n"
+            f"Using default location: Tel Aviv, Israel\n\n"
+            f"Use /setlocation to set your location."
+        )
+
+
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Start the restaurant search conversation."""
     chat_id = update.effective_chat.id
@@ -122,13 +199,17 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 async def handle_search_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle the user's search query and display results."""
+    chat_id = update.effective_chat.id
     query = update.message.text.strip()
+
+    # Get user's location or use default
+    lat, lon = user_locations.get(chat_id, (WOLT_LAT, WOLT_LON))
 
     # Show searching message
     searching_msg = await update.message.reply_text(f"🔍 Searching for '{query}'...")
 
-    # Search for venues
-    venues = await search_venues(query)
+    # Search for venues with user's location
+    venues = await search_venues(query, lat, lon)
 
     # Delete searching message
     await searching_msg.delete()
@@ -143,8 +224,9 @@ async def handle_search_query(update: Update, context: ContextTypes.DEFAULT_TYPE
     # Limit to top 10 results
     venues = venues[:10]
 
-    # Store venues in context for later use
+    # Store venues and location in context for later use
     context.user_data['venues'] = venues
+    context.user_data['location'] = (lat, lon)
 
     # Create inline keyboard with venue options
     keyboard = []
@@ -177,6 +259,7 @@ async def handle_venue_selection(update: Update, context: ContextTypes.DEFAULT_T
     # Extract venue index from callback data
     venue_idx = int(query.data.split('_')[1])
     venues = context.user_data.get('venues', [])
+    location = context.user_data.get('location', (WOLT_LAT, WOLT_LON))
 
     if venue_idx >= len(venues):
         await query.edit_message_text("❌ Invalid selection. Please use /search to try again.")
@@ -191,8 +274,9 @@ async def handle_venue_selection(update: Update, context: ContextTypes.DEFAULT_T
         del active_monitors[chat_id]
 
     # Create and start monitoring task
+    lat, lon = location
     task = asyncio.create_task(
-        monitor_restaurant_task(context.application, chat_id, selected_venue['name'], selected_venue['slug'])
+        monitor_restaurant_task(context.application, chat_id, selected_venue['name'], selected_venue['slug'], lat, lon)
     )
     active_monitors[chat_id] = task
 
@@ -208,15 +292,15 @@ async def handle_venue_selection(update: Update, context: ContextTypes.DEFAULT_T
     return ConversationHandler.END
 
 
-async def monitor_restaurant_task(app: Application, chat_id: int, venue_name: str, venue_slug: str) -> None:
+async def monitor_restaurant_task(app: Application, chat_id: int, venue_name: str, venue_slug: str, lat: str, lon: str) -> None:
     """Task that monitors a restaurant until it's online or 4 hours pass."""
     start_time = datetime.now()
     end_time = start_time + timedelta(hours=4)
 
     while datetime.now() < end_time:
         try:
-            # Use search API to check venue status
-            venues = await search_venues(venue_slug)
+            # Use search API to check venue status with user's location
+            venues = await search_venues(venue_slug, lat, lon)
 
             # Find the matching venue by slug
             matching_venue = None
@@ -227,7 +311,7 @@ async def monitor_restaurant_task(app: Application, chat_id: int, venue_name: st
 
             if not matching_venue:
                 # Try searching by name as fallback
-                venues = await search_venues(venue_name)
+                venues = await search_venues(venue_name, lat, lon)
                 for venue in venues:
                     if venue['slug'] == venue_slug or venue['name'].lower() == venue_name.lower():
                         matching_venue = venue
@@ -276,11 +360,17 @@ async def monitor_restaurant_task(app: Application, chat_id: int, venue_name: st
 
 def main() -> None:
     load_users()
+    load_user_locations()
     app = Application.builder().token(BOT_TOKEN).build()
 
     # Command handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stop", stop))
+    app.add_handler(CommandHandler("setlocation", setlocation))
+    app.add_handler(CommandHandler("mylocation", mylocation))
+
+    # Location message handler
+    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
 
     # Conversation handler for restaurant search
     conv_handler = ConversationHandler(
@@ -295,8 +385,13 @@ def main() -> None:
     app.add_handler(conv_handler)
 
     print("Bot started!")
-    print("Commands: /start, /stop, /search, /cancel")
-    print("Use /search to monitor restaurants on-demand.")
+    print("Commands:")
+    print("  /start - Register for notifications")
+    print("  /stop - Unregister from notifications")
+    print("  /setlocation - Set your location")
+    print("  /mylocation - View your current location")
+    print("  /search - Search and monitor restaurants")
+    print("  /cancel - Cancel current monitoring")
     app.run_polling()
 
 
